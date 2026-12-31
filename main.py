@@ -432,7 +432,7 @@ def _upload_book_file(book_id):
 # Groq setup (مفاتيح متعددة مع fallback تلقائي ونموذج لكل مفتاح)
 # ============================================================
 GROQ_CLIENTS = []
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 try:
     from groq import Groq
     _entries = _load_entries("GROQ_API_KEY", "GROQ_MODEL", GROQ_MODEL, "GROQ_API_KEY")
