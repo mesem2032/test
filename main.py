@@ -4,6 +4,11 @@ import sys
 import time
 import math
 import re
+import base64
+import hashlib
+import hmac
+import secrets
+import json
 from uuid import uuid4
 from pathlib import Path
 from fastapi import FastAPI, Request
@@ -74,30 +79,205 @@ def _is_admin_now(username: str) -> bool:
 def _authorize_admin(username: str = "") -> bool:
     return _is_admin_now((username or "").strip().lower())
 
+# ============================================================
+# الأمان: تشفير كلمات المرور (PBKDF2) + جلسة موقعة في كوكي HttpOnly
+# الهوية تُستخرج دائمًا من الجلسة الموقعة — لا يُوثق بأي username
+# أو acting_username يرسله العميل في الطلب.
+# ============================================================
+PBKDF2_ITERATIONS = 600_000
+AUTH_COOKIE = "nurser_session"
+AUTH_TTL_SECONDS = 24 * 60 * 60
+_EPHEMERAL_SECRET = None
+_LOGIN_ATTEMPTS = {}
+
+
+def _hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS, dklen=32)
+    return "pbkdf2_sha256${}${}${}".format(PBKDF2_ITERATIONS,
+                                            base64.b64encode(salt).decode(),
+                                            base64.b64encode(dk).decode())
+
+
+def _verify_password(stored, password: str) -> bool:
+    if not isinstance(stored, str) or not stored:
+        return False
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, iters, salt_b64, hash_b64 = stored.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", password.encode(),
+                                     base64.b64decode(salt_b64), int(iters), dklen=32)
+            return hmac.compare_digest(base64.b64encode(dk).decode(), hash_b64)
+        except Exception:
+            return False
+    # كلمات قديمة بنص صريح — تُرحَّل تلقائيًا عند أول دخول ناجح
+    return hmac.compare_digest(stored, password)
+
+
+def _auth_secret() -> bytes:
+    global _EPHEMERAL_SECRET
+    sec = (os.getenv("AUTH_SECRET") or "").strip()
+    if sec:
+        return sec.encode()
+    pk = (os.getenv("FIREBASE_PRIVATE_KEY") or "").strip()
+    em = (os.getenv("FIREBASE_CLIENT_EMAIL") or "").strip()
+    if pk and em:
+        return hashlib.sha256(f"nurser-auth-v1:{em}:{pk}".encode()).digest()
+    if DEV_MODE:
+        return b"nurser-dev-secret-not-for-production"
+    if _EPHEMERAL_SECRET is None:
+        _EPHEMERAL_SECRET = secrets.token_bytes(32)
+        print("[Auth Warning] AUTH_SECRET غير مضبوط — الجلسات مؤقتة لكل نسخة خادم. اضبط AUTH_SECRET في الإنتاج")
+    return _EPHEMERAL_SECRET
+
+
+def _b64u(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _b64u_dec(txt: str) -> bytes:
+    return base64.urlsafe_b64decode(txt + "=" * (-len(txt) % 4))
+
+
+def _create_token(username: str) -> str:
+    now = int(time.time())
+    payload = _b64u(json.dumps({"sub": username, "iat": now, "exp": now + AUTH_TTL_SECONDS},
+                               separators=(",", ":")).encode())
+    sig = _b64u(hmac.new(_auth_secret(), payload.encode(), hashlib.sha256).digest())
+    return f"{payload}.{sig}"
+
+
+def _verify_token(token: str) -> str:
+    try:
+        payload, sig = (token or "").split(".", 1)
+        expected = _b64u(hmac.new(_auth_secret(), payload.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, expected):
+            return ""
+        data = json.loads(_b64u_dec(payload))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return ""
+        return str(data.get("sub", "")).strip().lower()
+    except Exception:
+        return ""
+
+
+def _current_username(request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return _verify_token(auth[7:].strip())
+    return _verify_token(request.cookies.get(AUTH_COOKIE, "") or "")
+
+
+def _owns_account(request, username: str) -> bool:
+    return _current_username(request) == (username or "").strip().lower()
+
+
+def _unauthorized():
+    return JSONResponse(status_code=401, content={"status": "error", "message": "غير مصرح — سجل الدخول أولاً"})
+
+
+def _forbidden():
+    return JSONResponse(status_code=403, content={"status": "error", "message": "غير مصرح — لا تملك الصلاحية"})
+
+
+def _require_user(request):
+    return _current_username(request) or None
+
+
+def _require_admin(request):
+    uname = _current_username(request)
+    # الصلاحية تُفحص من قاعدة البيانات في كل طلب — لا من العميل ولا من التوكن
+    return uname if uname and _is_admin_now(uname) else None
+
+
+def _admin_gate(request):
+    """None لو أدمن فعلًا — وإلا رد الرفض المناسب (401 بدون جلسة / 403 لغير أدمن)."""
+    if not _current_username(request):
+        return _unauthorized()
+    if not _is_admin_now(_current_username(request)):
+        return _forbidden()
+    return None
+
+
+def _is_secure_request(request) -> bool:
+    if DEV_MODE:
+        return False
+    host = (request.headers.get("host") or "").lower()
+    if "localhost" in host or "127.0.0.1" in host:
+        return False
+    return True
+
+
+def _client_ip(request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    try:
+        return request.client.host or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _login_key(request, uname):
+    return f"{_client_ip(request)}|{uname}"
+
+
+def _login_locked(key) -> bool:
+    now = time.time()
+    lst = [t for t in _LOGIN_ATTEMPTS.get(key, []) if now - t < 300]
+    _LOGIN_ATTEMPTS[key] = lst
+    return len(lst) >= 5
+
+
+def _login_failed(key):
+    _LOGIN_ATTEMPTS.setdefault(key, []).append(time.time())
+
+
+def _login_clear(key):
+    _LOGIN_ATTEMPTS.pop(key, None)
+
+
 if not DEV_MODE:
     init_firebase()
 
 app = FastAPI(title="Smart Nursing Assistant")
 
+@app.middleware("http")
+async def _security_headers(request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' https://fonts.googleapis.com https://cdnjs.cloudflare.com 'unsafe-inline'; "
+        "font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+    return resp
+
+
 class UserAuth(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., max_length=64)
+    password: str = Field(..., max_length=128)
 
 class AdminAddUser(BaseModel):
-    username: str
-    password: str
-    display_name: str
+    username: str = Field(..., max_length=64)
+    password: str = Field(..., max_length=128)
+    display_name: str = Field(..., max_length=100)
 
 class UserDeleteRequest(BaseModel):
-    username: str
+    username: str = Field(..., max_length=64)
 
 class UserPasswordUpdate(BaseModel):
-    username: str
-    new_password: str
+    username: str = Field(..., max_length=64)
+    new_password: str = Field(..., max_length=128)
 
 class ChatPayload(BaseModel):
-    username: str
-    prompt: str
+    username: str = Field(default="", max_length=64)
+    prompt: str  # الحد الأقصى (4000) يُفحص يدويًا في /api/chat برسالة واضحة
     history: list = []
     provider: str = "gemini"
     conversation_id: str = ""
@@ -186,13 +366,13 @@ if DEV_MODE:
     def add_user_db(uname, password, display_name):
         if uname in _DEV_USERS:
             return False, "اسم المستخدم موجود بالفعل"
-        _DEV_USERS[uname] = {"password": password, "name": display_name or "جديد"}
+        _DEV_USERS[uname] = {"password": _hash_password(password), "name": display_name or "جديد"}
         return True, ""
 
     def update_user_password_db(uname, new_password):
         if uname not in _DEV_USERS:
             return False, "الحساب غير موجود"
-        _DEV_USERS[uname]["password"] = new_password
+        _DEV_USERS[uname]["password"] = _hash_password(new_password)
         return True, ""
 
     def delete_user_db(uname):
@@ -332,14 +512,14 @@ else:
 
     def add_user_db(uname, password, display_name):
         try:
-            db.reference(f'users/{uname}').set({"password": password, "name": display_name or "جديد"})
+            db.reference(f'users/{uname}').set({"password": _hash_password(password), "name": display_name or "جديد"})
             return True, ""
         except Exception as e:
             return False, f"خطأ أثناء الإضافة: {str(e)}"
 
     def update_user_password_db(uname, new_password):
         try:
-            db.reference(f'users/{uname}').update({"password": new_password})
+            db.reference(f'users/{uname}').update({"password": _hash_password(new_password)})
             return True, ""
         except Exception as e:
             return False, f"خطأ أثناء التحديث: {str(e)}"
@@ -574,51 +754,76 @@ def retrieve_chunks(query, book_id, k=RAG_TOP_K):
 def chunks_to_text(chunks):
     return "\n\n".join(f"[{c['label']}]\n{c['text']}" for c in chunks)
 
+
 @app.post("/api/login")
-async def login(d: UserAuth):
+async def login(d: UserAuth, request: Request):
     uname = d.username.strip().lower()
     pwd = d.password.strip()
+    key = _login_key(request, uname)
+    if _login_locked(key):
+        return JSONResponse(status_code=429, content={"status": "error", "message": "محاولات دخول كثيرة — حاول مرة أخرى بعد قليل"})
     db_data = get_users_db()
-    
-    if uname in db_data:
-        user_role = db_data[uname].get("role", "")
-        is_admin = (user_role == "admin")
-        
-        if pwd == db_data[uname].get("password"):
-            return {"status": "success", "name": db_data[uname].get("name"),
-                    "username": uname, "isAdmin": is_admin}
-            
+    user = db_data.get(uname) if isinstance(db_data, dict) else None
+    if user and _verify_password(user.get("password"), pwd):
+        _login_clear(key)
+        stored = user.get("password") or ""
+        if not str(stored).startswith("pbkdf2_sha256$"):
+            update_user_password_db(uname, pwd)  # ترحيل كلمة المرور القديمة إلى مشفرة
+        resp = JSONResponse(content={"status": "success", "name": user.get("name"),
+                                     "username": uname, "isAdmin": user.get("role", "") == "admin"})
+        resp.set_cookie(AUTH_COOKIE, _create_token(uname), max_age=AUTH_TTL_SECONDS,
+                        httponly=True, secure=_is_secure_request(request),
+                        samesite="lax", path="/")
+        return resp
+    _login_failed(key)
     return {"status": "error", "message": "الحساب غير موجود أو كلمة المرور خاطئة"}
 
+
+
 @app.get("/api/me")
-async def get_my_status(username: str = ""):
-    uname = (username or "").strip().lower()
+async def get_my_status(request: Request):
+    uname = _require_user(request)
+    if not uname:
+        return _unauthorized()
     db_data = get_users_db()
     if uname in db_data:
         return {"status": "success", "name": db_data[uname].get("name"),
                 "username": uname, "isAdmin": db_data[uname].get("role", "") == "admin"}
     return {"status": "error", "message": "المستخدم غير موجود", "isAdmin": False}
 
+
+
 @app.post("/api/promote-to-admin")
-async def promote_to_admin(req: ChatPayload, acting_username: str = ""):
-    if not _authorize_admin(acting_username):
-        return {"status": "error", "message": "غير مصرح — يجب أن تكون أدمن حالياً"}
+async def promote_to_admin(req: ChatPayload, request: Request):
+    _gate = _admin_gate(request)
+    if _gate is not None:
+        return _gate
     ok, msg = promote_user_db(req.username.strip().lower())
     return {"status": "success" if ok else "error", "message": msg}
 
+
+
 @app.post("/api/admin/users/add")
-async def add_user(d: AdminAddUser, acting_username: str = ""):
-    if not _authorize_admin(acting_username):
-        return {"status": "error", "message": "غير مصرح — يجب أن تكون أدمن حالياً"}
+async def add_user(d: AdminAddUser, request: Request):
+    _gate = _admin_gate(request)
+    if _gate is not None:
+        return _gate
     u = d.username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{3,32}", u):
+        return {"status": "error", "message": "اسم المستخدم: 3-32 حرفًا (أحرف إنجليزية صغيرة وأرقام و _ - فقط، بدون مسافات أو نقاط)"}
+    if len(d.password or "") < 8:
+        return {"status": "error", "message": "كلمة المرور يجب أن تكون 8 أحرف على الأقل"}
     if u in get_users_db(): return {"status": "error", "message": "اسم المستخدم موجود بالفعل"}
     ok, msg = add_user_db(u, d.password, d.display_name)
     return {"status": "success" if ok else "error", "message": msg}
 
+
+
 @app.get("/api/admin/users/list")
-async def get_admin_users_list(acting_username: str = ""):
-    if not _authorize_admin(acting_username):
-        return JSONResponse(status_code=403, content={"status": "error", "message": "غير مصرح — يجب أن تكون أدمن حالياً"})
+async def get_admin_users_list(request: Request):
+    _gate = _admin_gate(request)
+    if _gate is not None:
+        return _gate
     users = get_users_db()
     table_data = []
     for u_id, u_info in users.items():
@@ -629,19 +834,36 @@ async def get_admin_users_list(acting_username: str = ""):
         })
     return JSONResponse(content=table_data)
 
+
+
 @app.post("/api/admin/users/update-password")
-async def update_password(req: UserPasswordUpdate, acting_username: str = ""):
-    if not _authorize_admin(acting_username):
-        return {"status": "error", "message": "غير مصرح — يجب أن تكون أدمن حالياً"}
+async def update_password(req: UserPasswordUpdate, request: Request):
+    _gate = _admin_gate(request)
+    if _gate is not None:
+        return _gate
+    if len(req.new_password or "") < 8:
+        return {"status": "error", "message": "كلمة المرور يجب أن تكون 8 أحرف على الأقل"}
     ok, msg = update_user_password_db(req.username.strip().lower(), req.new_password)
     return {"status": "success" if ok else "error", "message": msg}
 
+
+
 @app.post("/api/admin/users/delete")
-async def delete_user(req: UserDeleteRequest, acting_username: str = ""):
-    if not _authorize_admin(acting_username):
-        return {"status": "error", "message": "غير مصرح — يجب أن تكون أدمن حالياً"}
+async def delete_user(req: UserDeleteRequest, request: Request):
+    _gate = _admin_gate(request)
+    if _gate is not None:
+        return _gate
     ok, msg = delete_user_db(req.username.strip().lower())
     return {"status": "success" if ok else "error", "message": msg}
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    resp = JSONResponse(content={"status": "success"})
+    resp.delete_cookie(AUTH_COOKIE, path="/", httponly=True,
+                       samesite="lax", secure=_is_secure_request(request))
+    return resp
+
 
 SYSTEM_INSTR = """أنت «Nurser Ai» — أداة مراجعة لطلاب التمريض تعمل حصرياً على كتاب واحد محدد من المقرر: {BOOK_TITLE}. التزم بالقواعد التالية بشكل صارم في كل إجابة:
 
@@ -775,8 +997,11 @@ async def ask_groq(req: ChatPayload):
     print(f"[Groq Chat Error] {str(last_err)}")
     return JSONResponse(content={"reply": f"⚠️ خطأ Groq: {str(last_err)}"}, status_code=500)
 
+
 @app.get("/api/providers")
-async def get_providers():
+async def get_providers(request: Request):
+    if not _require_user(request):
+        return _unauthorized()
     gemini_models = sorted({e["model"] for e in GEMINI_ENTRIES})
     groq_models = sorted({m for _, m in GROQ_CLIENTS})
     if DEV_MODE:
@@ -795,8 +1020,24 @@ async def get_providers():
         "books": [{"id": b["id"], "title": b["title"], "available": b["id"] in PDF_FILES} for b in BOOKS]
     })
 
+
+
 @app.post("/api/chat")
-async def ask_ai(req: ChatPayload):
+async def ask_ai(req: ChatPayload, request: Request):
+    uname = _require_user(request)
+    if not uname:
+        return _unauthorized()
+    req.username = uname  # الهوية من الجلسة الموقعة فقط — لا يُوثق بما يرسله العميل
+    if not (req.prompt or "").strip():
+        return JSONResponse(status_code=400, content={"status": "error", "reply": "اكتب سؤالًا أولًا"})
+    if len(req.prompt) > 4000:
+        return JSONResponse(status_code=400, content={"status": "error", "reply": "السؤال طويل جدًا (الحد الأقصى 4000 حرف)"})
+    clean_hist = []
+    for h in (req.history or []):
+        if isinstance(h, dict):
+            clean_hist.append({"role": "user" if h.get("role") == "user" else "assistant",
+                               "content": str(h.get("content", ""))[:2000]})
+    req.history = clean_hist[-50:]
     provider = (req.provider or "gemini").strip().lower()
     # إنشاء/حل المحادثة: العنوان = أول سؤال (مختصر)، والمادة والنسخة = اختيار المستخدم
     req.conversation_id = resolve_conversation_db(req.username, req.conversation_id, req.prompt, req.book, req.model)
@@ -814,45 +1055,77 @@ async def ask_ai(req: ChatPayload):
         return await ask_groq(req)
     return await ask_gemini(req)
 
+
+
 @app.get("/api/books")
-async def get_books():
+async def get_books(request: Request):
+    if not _require_user(request):
+        return _unauthorized()
     return JSONResponse(content=[
         {"id": b["id"], "title": b["title"],
          "available": b["id"] in PDF_FILES or not GEMINI_ENTRIES} for b in BOOKS
     ])
 
+
 @app.get("/api/conversations/{username}")
-async def get_conversations(username: str):
-    migrate_legacy_chats(username)
-    return JSONResponse(content=list_conversations_db(username))
+async def get_conversations(username: str, request: Request):
+    if not _require_user(request):
+        return _unauthorized()
+    if not _owns_account(request, username):
+        return _forbidden()
+    uname = username.strip().lower()
+    migrate_legacy_chats(uname)
+    return JSONResponse(content=list_conversations_db(uname))
+
 
 @app.post("/api/conversations/{username}")
-async def create_conversation(username: str, d: dict = None):
+async def create_conversation(username: str, request: Request, d: dict = None):
+    if not _require_user(request):
+        return _unauthorized()
+    if not _owns_account(request, username):
+        return _forbidden()
     d = d or {}
-    cid, ok, msg = create_conversation_db(username, (d.get("title") or "").strip())
+    cid, ok, msg = create_conversation_db(username.strip().lower(), (d.get("title") or "").strip())
     return JSONResponse(content={"id": cid, "ok": ok, "message": msg})
 
+
 @app.delete("/api/conversations/{username}/{conv_id}")
-async def delete_conversation(username: str, conv_id: str):
-    ok, msg = delete_conversation_db(username, conv_id)
+async def delete_conversation(username: str, conv_id: str, request: Request):
+    if not _require_user(request):
+        return _unauthorized()
+    if not _owns_account(request, username):
+        return _forbidden()
+    ok, msg = delete_conversation_db(username.strip().lower(), conv_id)
     return JSONResponse(content={"ok": ok, "message": msg})
+
 
 @app.patch("/api/conversations/{username}/{conv_id}")
-async def rename_conversation(username: str, conv_id: str, d: dict = None):
+async def rename_conversation(username: str, conv_id: str, request: Request, d: dict = None):
+    if not _require_user(request):
+        return _unauthorized()
+    if not _owns_account(request, username):
+        return _forbidden()
     d = d or {}
-    ok, msg = rename_conversation_db(username, conv_id, (d.get("title") or "").strip())
+    ok, msg = rename_conversation_db(username.strip().lower(), conv_id, (d.get("title") or "").strip())
     return JSONResponse(content={"ok": ok, "message": msg})
 
+
 @app.get("/api/messages/{username}")
-async def get_msgs(username: str, conversation_id: str = ""):
+async def get_msgs(username: str, request: Request, conversation_id: str = ""):
+    if not _require_user(request):
+        return _unauthorized()
+    if not _owns_account(request, username):
+        return _forbidden()
+    uname = username.strip().lower()
     cid = (conversation_id or "").strip()
     if not cid:
-        migrate_legacy_chats(username)
-        convs = list_conversations_db(username)
+        migrate_legacy_chats(uname)
+        convs = list_conversations_db(uname)
         cid = convs[0]["id"] if convs else ""
     if not cid:
         return JSONResponse(content=[])
-    return JSONResponse(content=load_history(username, cid))
+    return JSONResponse(content=load_history(uname, cid))
+
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
